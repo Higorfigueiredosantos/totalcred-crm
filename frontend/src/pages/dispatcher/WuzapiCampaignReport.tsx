@@ -16,9 +16,9 @@ interface Props {
   onStop?: () => void
 }
 
-// Relatório da campanha via Wuzapi (BETA) — funil reduzido (sem
-// Entregues/Lidos, já que não há confirmação de entrega vinda do whatsmeow
-// configurada nesse teste).
+// Relatório da campanha via Wuzapi (BETA). Entregues/Lidos vêm do recibo
+// real do aparelho (evento ReadReceipt do wuzapi) — campanhas antigas, de
+// antes desse recibo ser ligado, aparecem com 0 nessas linhas.
 export default function WuzapiCampaignReport({
   item, recalculating, onClose, onRecalc, onExportCSV, onDeleteHistory, onTogglePause, onStop,
 }: Props) {
@@ -32,11 +32,15 @@ export default function WuzapiCampaignReport({
   const success = item.results.filter(r => r.status === 'success').length
   const failed = item.results.filter(r => r.status === 'failed').length
   const interacted = item.finalStats?.interacted ?? 0
+  const delivered = item.results.filter(r => r.ack).length
+  const read = item.results.filter(r => r.ack === 'read').length
 
   const funnel = [
     { label: 'Total',        value: total,                       pct: 100,                                                       color: 'bg-purple-500', icon: '👥' },
     { label: 'Processados',  value: item.stats.current || total, pct: Math.round(((item.stats.current || total) / total) * 100), color: 'bg-purple-400', icon: '📤' },
     { label: 'Enviados',     value: success,                     pct: Math.round((success / total) * 100),                       color: 'bg-blue-500',   icon: '✈️' },
+    { label: 'Entregues',    value: delivered,                   pct: Math.round((delivered / total) * 100),                     color: 'bg-cyan-500',   icon: '📬' },
+    { label: 'Lidos',        value: read,                        pct: Math.round((read / total) * 100),                          color: 'bg-green-500',  icon: '👀' },
     { label: 'Interagiram',  value: interacted,                  pct: Math.round((interacted / total) * 100),                    color: 'bg-orange-400', icon: '💬' },
     { label: 'Falhas',       value: failed,                      pct: Math.round((failed / total) * 100),                        color: 'bg-red-500',    icon: '❌' },
   ]
@@ -55,7 +59,7 @@ export default function WuzapiCampaignReport({
               <p className="font-semibold text-white">{item.name}</p>
               <span className="text-xs px-2 py-0.5 bg-orange-900/40 text-orange-300 rounded-full">Relatório · Via Wuzapi (Beta)</span>
             </div>
-            <p className="text-xs text-gray-500 mt-0.5">Sem confirmação de entrega/leitura nesse teste — só envio</p>
+            <p className="text-xs text-gray-500 mt-0.5">Entregue/lido = recibo real do aparelho do cliente</p>
           </div>
           <div className="flex items-center gap-2">
             {item.status === 'running' && onTogglePause && (
@@ -143,10 +147,14 @@ export default function WuzapiCampaignReport({
                             <td className="px-3 py-1.5 max-w-[100px] truncate">{r.name || '—'}</td>
                             <td className="px-3 py-1.5 text-gray-500">{r.via || '—'}</td>
                             <td className="px-3 py-1.5">
-                              {r.status === 'success'
-                                ? <span className="flex items-center gap-1 text-green-400"><CheckCircle size={10} /> Enviado</span>
+                              {r.status === 'success' && r.ack === 'read'
+                                ? <span className="flex items-center gap-1 text-green-400"><CheckCircle size={10} /> Lido</span>
+                                : r.status === 'success' && r.ack === 'delivered'
+                                ? <span className="flex items-center gap-1 text-cyan-400"><CheckCircle size={10} /> Entregue</span>
+                                : r.status === 'success'
+                                ? <span className="flex items-center gap-1 text-blue-300" title="Aceito pelo servidor, sem recibo do aparelho ainda"><CheckCircle size={10} /> Enviado</span>
                                 : r.status === 'failed'
-                                ? <span className="flex items-center gap-1 text-red-400"><XCircle size={10} /> Falha</span>
+                                ? <span className="flex items-center gap-1 text-red-400" title={r.error}><XCircle size={10} /> {r.noWhatsapp ? 'Sem WhatsApp' : 'Falha'}</span>
                                 : <span className="flex items-center gap-1 text-yellow-400"><Clock size={10} /> Enviando</span>}
                             </td>
                           </tr>

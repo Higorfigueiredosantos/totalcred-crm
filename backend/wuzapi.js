@@ -10,6 +10,7 @@ const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
 const { applyVars, resolvePayload, normalizeBrazilPhone, randDelaySec, createTemplateSpinner, createShuffleBag } = require('./campaignVars')
+const stealth = require('./wuzapiStealth')
 
 const WUZAPI_URL = process.env.WUZAPI_URL || 'http://wuzapi:8080'
 const WUZAPI_ADMIN_TOKEN = process.env.WUZAPI_ADMIN_TOKEN || ''
@@ -374,6 +375,51 @@ async function resolveWhatsappJid(client, phone) {
   return { jid: `${phone}@s.whatsapp.net`, notOnWhatsapp: false }
 }
 
+// Consulta vários números de uma vez (o /user/check aceita lista). Na
+// campanha isso substitui o "consulta e manda na hora" contato a contato —
+// uma rajada perfeita de consulta→envio é assinatura clássica de robô.
+// Devolve Map(telefone limpo -> { jid, notOnWhatsapp }); números que o
+// wuzapi não devolveu ficam fora do Map (o envio cai no resolve individual).
+async function checkNumbersBatch(client, phones) {
+  const out = new Map()
+  if (!phones.length) return out
+  const { data } = await client.post('/user/check', { Phone: phones })
+  const users = data?.data?.Users || data?.Users || []
+  users.forEach((u, idx) => {
+    const key = cleanPhone(u?.Query || '') || phones[idx]
+    if (!key) return
+    if (u?.IsInWhatsapp === false) out.set(key, { jid: null, notOnWhatsapp: true })
+    else if (u?.JID) out.set(key, { jid: u.JID, notOnWhatsapp: false })
+  })
+  return out
+}
+
+// JID do próprio número da instância (sem sufixo de dispositivo) — usado
+// como "Participant" ao citar a mensagem de abertura na abordagem em 2 passos.
+async function getOwnJid(client) {
+  try {
+    const { data } = await client.get('/session/status')
+    const raw = data?.data?.Jid || data?.data?.jid || ''
+    const user = String(raw).split('@')[0].split(':')[0]
+    return user ? `${user}@s.whatsapp.net` : null
+  } catch (e) { return null }
+}
+
+// "Digitando..." antes do envio: online -> digitando N s -> pausa. Falha de
+// presença nunca impede o envio (é só disfarce).
+async function simulateTyping(client, jid, seconds) {
+  try { await client.post('/user/presence', { type: 'available' }) } catch (e) {}
+  await sleep(stealth.randBetween(700, 1800))
+  try { await client.post('/chat/presence', { Phone: jid, State: 'composing' }) } catch (e) {}
+  await sleep(seconds * 1000)
+  try { await client.post('/chat/presence', { Phone: jid, State: 'paused' }) } catch (e) {}
+  await sleep(stealth.randBetween(300, 900))
+}
+
+async function goOffline(client) {
+  try { await client.post('/user/presence', { type: 'unavailable' }) } catch (e) {}
+}
+
 // Texto simples — usado pra responder pelo Mensagens (equivalente ao envio
 // normal de um chip comum).
 async function sendText(instanceName, to, text) {
@@ -398,7 +444,11 @@ async function sendText(instanceName, to, text) {
 // Um único endpoint (/chat/send/buttons) cobre os 4 formatos do wizard —
 // botões simples, link no botão (cta_url), imagem+botões e imagem+link —
 // a única diferença é presença de Image e o "type" de cada botão.
-async function sendButtons(instanceName, to, payload = {}) {
+// opts (usado pela campanha):
+//   jid          — JID já resolvido em lote (pula o /user/check individual)
+//   randomIds    — IDs de botão aleatórios por envio (sem "btn_0" fixo)
+//   quote        — { id, text, participant }: manda o botão citando essa mensagem
+async function sendButtons(instanceName, to, payload = {}, opts = {}) {
   const entry = loadRegistry()[instanceName]
   if (!entry) throw new Error('Instância não encontrada')
   const phone = cleanPhone(to)
@@ -406,23 +456,41 @@ async function sendButtons(instanceName, to, payload = {}) {
   const client = userClient(entry.token)
 
   const buttons = (payload.buttons || []).filter(b => b?.text?.trim()).slice(0, 3).map((b, idx) => {
+    const id = opts.randomIds ? stealth.randomButtonId() : (b.id || `btn_${idx}`)
     if (b.type === 'url' && b.url?.trim()) {
-      return { type: 'cta_url', title: String(b.text).slice(0, 20), id: b.id || `btn_${idx}`, url: b.url.trim() }
+      return { type: 'cta_url', title: String(b.text).slice(0, 20), id, url: b.url.trim() }
     }
-    return { type: 'reply', title: String(b.text).slice(0, 20), id: b.id || `btn_${idx}` }
+    return { type: 'reply', title: String(b.text).slice(0, 20), id }
   })
   if (buttons.length === 0) throw new Error('Adicione ao menos um botão')
 
-  const { jid, notOnWhatsapp } = await resolveWhatsappJid(client, phone)
-  if (notOnWhatsapp) throw new Error('Esse número não tem WhatsApp')
+  let jid = opts.jid
+  if (!jid) {
+    const r = await resolveWhatsappJid(client, phone)
+    if (r.notOnWhatsapp) throw new Error('Esse número não tem WhatsApp')
+    jid = r.jid
+  }
 
-  const { data } = await client.post('/chat/send/buttons', {
+  const body = {
     Phone: jid,
     Body: payload.text || '',
     Footer: payload.footer || undefined,
     Image: payload.image || undefined,
     Buttons: buttons,
-  })
+  }
+  if (opts.quote?.id && opts.quote?.participant) {
+    body.ContextInfo = { StanzaID: opts.quote.id, Participant: opts.quote.participant }
+    body.QuotedMessage = { conversation: opts.quote.text || '' }
+  }
+  const { data } = await client.post('/chat/send/buttons', body)
+  if (!data) throw new Error('Falha ao enviar')
+  return { ok: true, messageId: data?.Id || data?.data?.Id || null }
+}
+
+// Texto puro pra um JID já resolvido — mensagem de abertura da abordagem em
+// 2 passos da campanha.
+async function postTextToJid(client, jid, text) {
+  const { data } = await client.post('/chat/send/text', { Phone: jid, Body: text || '' })
   if (!data) throw new Error('Falha ao enviar')
   return { ok: true, messageId: data?.Id || data?.data?.Id || null }
 }
@@ -624,9 +692,82 @@ function handleWebhookMessage(body) {
   })
 }
 
+// ── Recibos de entrega/leitura (evento ReadReceipt do wuzapi) ────────────────
+// O wuzapi manda { type:'ReadReceipt', state:'Delivered'|'Read'|'ReadSelf',
+// event:{ MessageIDs:[...] } }. Cada mensagem enviada pela campanha (botão e,
+// na abordagem em 2 passos, também a abertura) fica indexada aqui pelo ID ->
+// resultado do contato, pra campanha saber de verdade o que chegou.
+const ACK_RANK = { delivered: 1, read: 2 }
+const campaignMsgIndex = new Map() // messageId -> { result, campaignId, instance }
+const finishedCampaignResults = new Map() // campaignId -> results (pra atualizar o histórico depois)
+const pendingHistoryFlush = new Set()
+let historyFlushTimer = null
+
+function trackCampaignMsg(messageId, result, campaignId, instance) {
+  if (!messageId) return
+  campaignMsgIndex.set(messageId, { result, campaignId, instance })
+  if (campaignMsgIndex.size > 30000) {
+    // descarta os mais antigos (Map preserva ordem de inserção)
+    const drop = campaignMsgIndex.size - 25000
+    let n = 0
+    for (const k of campaignMsgIndex.keys()) { if (n++ >= drop) break; campaignMsgIndex.delete(k) }
+  }
+}
+
+// Recibo que chega depois da campanha terminar (pessoa abriu horas depois)
+// também atualiza o histórico salvo — com debounce pra não reescrever o JSON
+// a cada recibo.
+function scheduleHistoryAckFlush(campaignId) {
+  pendingHistoryFlush.add(String(campaignId))
+  if (historyFlushTimer) return
+  historyFlushTimer = setTimeout(() => {
+    historyFlushTimer = null
+    const ids = [...pendingHistoryFlush]
+    pendingHistoryFlush.clear()
+    try {
+      const list = loadHistory()
+      let changed = false
+      for (const id of ids) {
+        const rec = list.find(r => r.id === id)
+        const live = finishedCampaignResults.get(id)
+        if (!rec || !live) continue
+        rec.results = live.map(r => ({ ...r }))
+        rec.delivered = live.filter(r => r.ack).length
+        rec.read = live.filter(r => r.ack === 'read').length
+        changed = true
+      }
+      if (changed) fs.writeFileSync(HISTORY_FILE, JSON.stringify(list, null, 2))
+    } catch (e) { console.error('[Wuzapi] Erro ao atualizar recibos no histórico:', e.message) }
+  }, 5000)
+}
+
+function handleWebhookReceipt(body) {
+  if (body?.type !== 'ReadReceipt') return
+  const state = String(body.state || '')
+  const ack = state === 'Read' ? 'read' : state === 'Delivered' ? 'delivered' : null
+  if (!ack) return
+  const ids = body.event?.MessageIDs || body.event?.MessageIds || []
+  for (const id of ids) {
+    const entry = campaignMsgIndex.get(id)
+    if (!entry) continue
+    const { result } = entry
+    if ((ACK_RANK[result.ack] || 0) >= ACK_RANK[ack]) continue
+    result.ack = ack
+    if (!result.deliveredAt) result.deliveredAt = Date.now()
+    if (ack === 'read') result.readAt = Date.now()
+    if (campaignState.startedAt === entry.campaignId) {
+      campaignState.receiptsSeen = (campaignState.receiptsSeen || 0) + 1
+      _broadcast('wuzapi_campaign', { type: 'ack_update', number: result.number, messageId: id, ack })
+    } else {
+      scheduleHistoryAckFlush(entry.campaignId)
+    }
+  }
+}
+
 function handleWebhook(body) {
   try {
     handleWebhookMessage(body)
+    handleWebhookReceipt(body)
   } catch (e) {
     console.error('[Wuzapi] Erro processando webhook:', e.message)
   }
@@ -728,10 +869,27 @@ function summarizePayload(payload) {
   return { ...rest, image: images[0], imageCount: images.length || undefined }
 }
 
+// Freio por entrega: depois de mandar pelo menos FREIO_MIN_SAMPLE mensagens
+// que já tiveram FREIO_GRACE_MS pra chegar, se menos de FREIO_MIN_RATE delas
+// tiveram recibo de entrega, a instância sai da rotação — é o sinal clássico
+// de número sendo filtrado/limitado pelo WhatsApp, e insistir só acelera o
+// bloqueio. Só vale se o webhook de recibos estiver comprovadamente
+// funcionando (pelo menos 1 recibo já chegou nessa campanha), pra uma falha
+// do webhook não parar uma campanha saudável.
+const FREIO_MIN_SAMPLE = 12
+const FREIO_GRACE_MS = 4 * 60 * 1000
+const FREIO_MIN_RATE = 0.2
+// Quantos números consultar por vez no /user/check (em vez de 1 por envio)
+const CHECK_BATCH_SIZE = 20
+
 async function runCampaign(data) {
-  const { name, payload, instanceNames, contacts, delayMin = 5, delayMax = 15, batchDelay, spinWithAI, firstNameOnly } = data
+  const { name, payload, instanceNames, delayMin = 5, delayMax = 15, batchDelay, spinWithAI, firstNameOnly } = data
+  // Ordem embaralhada: planilha costuma vir ordenada (números em sequência).
+  const contacts = stealth.shuffled(data.contacts || [])
   const imageBag = createShuffleBag(campaignImages(payload))
   const spinner = spinWithAI ? createTemplateSpinner(payload?.text || '') : null
+  const openerTemplate = String(payload?.opener || '').trim()
+  const openerSpinner = spinWithAI && openerTemplate ? createTemplateSpinner(openerTemplate) : null
 
   try {
     // Nenhuma dessas instâncias pode estar ocupada num maturador rodando —
@@ -747,17 +905,25 @@ async function runCampaign(data) {
     // /session/status, não a listagem em lote de listInstances — essa pode
     // devolver um status momentaneamente errado por uma falha pontual do
     // wuzapi), se cada instância escolhida está mesmo logada ANTES de gastar
-    // tentativas de envio nela. Sem isso, uma instância que já tinha caído
-    // antes do disparo só era descoberta depois de 3 falhas seguidas (ver
-    // CAMPAIGN_MAX_CONSECUTIVE_FAILURES) — na prática parecia "a campanha
-    // desconectou o canal assim que iniciei", quando na verdade ele já não
-    // estava conectado e a campanha só expôs isso.
+    // tentativas de envio nela.
     const statuses = await Promise.all(
       instanceNames.map(n => getInstanceStatus(n).catch(() => ({ instance: n, status: 'disconnected' })))
     )
     const offline = statuses.filter(s => s.status !== 'connected').map(s => s.instance)
     if (offline.length) {
       throw new Error(`Essas instâncias não estão conectadas: ${offline.join(', ')}. Reconecte antes de iniciar o disparo.`)
+    }
+
+    // Recibos de entrega: garante a inscrição no ReadReceipt de cada
+    // instância (já houve instância inscrita só em "Message", e aí a campanha
+    // ficava cega) e guarda o JID próprio de cada uma (citação em 2 passos).
+    const registry = loadRegistry()
+    const clients = {}
+    const ownJids = {}
+    for (const n of instanceNames) {
+      clients[n] = userClient(registry[n].token)
+      await ensureWuzapiWebhook(registry[n].token)
+      ownJids[n] = await getOwnJid(clients[n])
     }
 
     // Se o usuário configurou uma pausa de lote própria (mesma caixinha da via
@@ -772,21 +938,53 @@ async function runCampaign(data) {
     campaignState.stopped = false
     campaignState.running = true
     campaignState.current = data
+    campaignState.receiptsSeen = 0
     const startedAt = Date.now()
     campaignState.startedAt = startedAt
-    let success = 0, failed = 0
+    let success = 0, failed = 0, noWhatsapp = 0
     let consecutiveFailures = 0
     let batchCount = 0
     let rrIndex = 0
+    let active = [...instanceNames]
+    const sentByInstance = Object.fromEntries(instanceNames.map(n => [n, []]))
+    const jidCache = new Map()
+    let warnedNoReceipts = false
 
-    _broadcast('wuzapi_campaign', { type: 'started', instances: instanceNames, total: contacts.length })
+    _broadcast('wuzapi_campaign', { type: 'started', instances: instanceNames, total: contacts.length, twoStep: !!openerTemplate })
+
+    // Consulta "tem WhatsApp?" em lote, só quando o cache não tem o contato
+    // da vez: pega os próximos CHECK_BATCH_SIZE ainda não consultados.
+    async function ensureChecked(fromIdx, instanceName) {
+      const phone = cleanPhone(contacts[fromIdx].number)
+      if (jidCache.has(phone)) return
+      const batch = []
+      for (let j = fromIdx; j < contacts.length && batch.length < CHECK_BATCH_SIZE; j++) {
+        const p = cleanPhone(contacts[j].number)
+        if (p.length >= 10 && !jidCache.has(p) && !campaignState.sentNumbers.has(contacts[j].number) && !batch.includes(p)) batch.push(p)
+      }
+      try {
+        const res = await checkNumbersBatch(clients[instanceName], batch)
+        for (const [k, v] of res) jidCache.set(k, v)
+      } catch (e) { /* sem cache -> sendButtons resolve individualmente */ }
+    }
+
+    // Freio por entrega (ver FREIO_*). Devolve o motivo se a instância deve sair.
+    function deliveryBrake(instanceName) {
+      if (!campaignState.receiptsSeen) return null
+      const now = Date.now()
+      const matured = sentByInstance[instanceName].filter(s => now - s.at >= FREIO_GRACE_MS)
+      if (matured.length < FREIO_MIN_SAMPLE) return null
+      const recent = matured.slice(-30)
+      const delivered = recent.filter(s => s.result.ack).length
+      const rate = delivered / recent.length
+      if (rate >= FREIO_MIN_RATE) return null
+      return `só ${delivered} de ${recent.length} mensagens (${Math.round(rate * 100)}%) chegaram nos aparelhos — o WhatsApp provavelmente está filtrando esse número`
+    }
 
     // Aquecimento: o primeiro envio também espera um delay aleatório (mesma
     // faixa configurada pra entre contatos) em vez de sair na hora que o
-    // usuário clica "Iniciar" — abrir a campanha com uma mensagem instantânea
-    // é o padrão mais fácil de ser flagrado como automação; esperar antes do
-    // primeiro envio dá ao início da campanha a mesma cara "humana" do resto.
-    const warmup = randDelaySec(delayMin, delayMax)
+    // usuário clica "Iniciar".
+    const warmup = stealth.humanDelaySec(delayMin, delayMax)
     _broadcast('wuzapi_campaign', { type: 'waiting', delay: warmup, next: 1 })
     await sleep(warmup * 1000)
 
@@ -805,13 +1003,28 @@ async function runCampaign(data) {
       campaignState.results.push(result)
       _broadcast('wuzapi_campaign', { type: 'progress', contact: result, success, failed, total: contacts.length, current: i + 1 })
 
+      const instanceName = active[rrIndex % active.length]
+      rrIndex++
+      const client = clients[instanceName]
+
+      // Número sem WhatsApp: sai da lista sem gastar envio nem espera, e não
+      // conta como falha seguida (não é sinal de instância caída).
+      await ensureChecked(i, instanceName)
+      const checked = jidCache.get(cleanPhone(contact.number))
+      if (checked?.notOnWhatsapp) {
+        result.status = 'failed'
+        result.error = 'Número sem WhatsApp'
+        result.noWhatsapp = true
+        failed++
+        noWhatsapp++
+        _broadcast('wuzapi_campaign', { type: 'result', contact: result, success, failed })
+        continue
+      }
+
       try {
-        const instanceName = instanceNames[rrIndex % instanceNames.length]
-        rrIndex++
+        const jid = checked?.jid || (await resolveWhatsappJid(client, cleanPhone(contact.number))).jid
         // Spin roda em cima do template (placeholders ainda intactos) — só
-        // depois disso os {{vars}} são resolvidos pro contato da vez. Cada
-        // versão gerada já foi validada (mesmas variáveis/números/links do
-        // original) e nunca repete uma versão anterior da campanha.
+        // depois disso os {{vars}} são resolvidos pro contato da vez.
         let text = payload.text
         if (spinner) {
           const spun = await spinner.next()
@@ -820,17 +1033,47 @@ async function runCampaign(data) {
             ? { type: 'spin', ok: true, number: contact.number }
             : { type: 'spin', ok: false, number: contact.number, reason: spun.reason })
         }
-        // Imagem sorteada por envio (sem repetir até passar por todas). Não
-        // passa a lista inteira pro resolvePayload — ele percorreria todos os
-        // base64 aplicando regex à toa.
-        const { images: _allImages, ...baseTemplate } = payload
-        const templateForContact = { ...baseTemplate, text, image: imageBag.next() }
+        // Variações sorteadas por envio: texto de cada botão e rodapé.
+        // Imagem sorteada (sem repetir até passar por todas) e com hash único.
+        const { images: _allImages, opener: _opener, ...baseTemplate } = payload
+        const image = imageBag.next()
+        const templateForContact = {
+          ...baseTemplate,
+          text,
+          footer: stealth.pickVariant(payload.footer || '') || undefined,
+          image: image ? stealth.uniquifyImageDataUri(image) : undefined,
+          buttons: (payload.buttons || []).map(b => ({ ...b, text: stealth.pickVariant(b.text, b.variants).slice(0, 20), variants: undefined })),
+        }
         const resolved = resolvePayload(templateForContact, contact, firstNameOnly)
-        const sent = await sendButtons(instanceName, contact.number, resolved)
+
+        // Abordagem em 2 passos: texto puro primeiro (abre a conversa como
+        // uma pessoa faria), depois o botão citando essa mensagem.
+        let quote = null
+        if (openerTemplate) {
+          let openerText = openerTemplate
+          if (openerSpinner) openerText = (await openerSpinner.next()).text
+          openerText = applyVars(openerText, contact, firstNameOnly)
+          await simulateTyping(client, jid, stealth.typingSecondsFor(openerText))
+          const op = await postTextToJid(client, jid, openerText)
+          result.openerId = op.messageId || undefined
+          trackCampaignMsg(op.messageId, result, startedAt, instanceName)
+          broadcastOutboundEcho(instanceName, contact.number, { text: openerText }, op.messageId)
+          quote = ownJids[instanceName] && op.messageId ? { id: op.messageId, text: openerText, participant: ownJids[instanceName] } : null
+          // "lendo/pensando" antes de mandar a segunda parte
+          await sleep(stealth.randBetween(4000, 11000))
+        }
+
+        await simulateTyping(client, jid, stealth.typingSecondsFor(resolved.text))
+        const sent = await sendButtons(instanceName, contact.number, resolved, { jid, randomIds: true, quote })
+        await sleep(stealth.randBetween(800, 2500))
+        await goOffline(client)
+
         result.status = 'success'
         result.via = instanceName
         result.sentAt = Date.now()
         if (sent?.messageId) result.messageId = sent.messageId
+        trackCampaignMsg(sent?.messageId, result, startedAt, instanceName)
+        sentByInstance[instanceName].push({ at: Date.now(), result })
         success++
         batchCount++
         consecutiveFailures = 0
@@ -838,7 +1081,9 @@ async function runCampaign(data) {
         _broadcast('wuzapi_campaign', { type: 'result', contact: result, success, failed })
         broadcastOutboundEcho(instanceName, contact.number, resolved, sent?.messageId)
       } catch (e) {
+        goOffline(client)
         result.status = 'failed'
+        result.via = instanceName
         result.error = e?.response?.data?.error || e.message || 'Erro desconhecido'
         failed++
         consecutiveFailures++
@@ -848,14 +1093,31 @@ async function runCampaign(data) {
           campaignState.stopped = true
           _broadcast('wuzapi_campaign', {
             type: 'circuit_break',
-            // Mostra o erro real da última falha (ex.: número inválido) em vez
-            // de só cravar "a instância caiu" — esse texto genérico escondia
-            // casos como número mal formatado, que não tem nada a ver com a
-            // sessão do wuzapi ter caído de verdade.
             reason: `⚠️ ${consecutiveFailures} envios seguidos falharam (último erro: "${result.error}") — pode ser a instância que caiu (pede novo QR) ou algo errado nos dados enviados (ex.: número sem DDI). Campanha parada automaticamente antes de mandar o resto da lista pro vazio.`,
           })
           break
         }
+      }
+
+      // Freio por entrega — confere todas as instâncias ativas a cada envio.
+      for (const n of [...active]) {
+        const why = deliveryBrake(n)
+        if (!why) continue
+        active = active.filter(x => x !== n)
+        _broadcast('wuzapi_campaign', { type: 'instance_suspended', instance: n, reason: why, remaining: active })
+      }
+      if (!active.length) {
+        campaignState.stopped = true
+        _broadcast('wuzapi_campaign', {
+          type: 'circuit_break',
+          reason: '⚠️ Todas as instâncias foram freadas: as mensagens pararam de chegar nos aparelhos (sem recibo de entrega). Campanha parada pra proteger os números — espere algumas horas antes de disparar de novo.',
+        })
+        break
+      }
+      if (!warnedNoReceipts && !campaignState.receiptsSeen && success >= FREIO_MIN_SAMPLE &&
+          Object.values(sentByInstance).flat().some(s => Date.now() - s.at >= FREIO_GRACE_MS)) {
+        warnedNoReceipts = true
+        _broadcast('wuzapi_campaign', { type: 'no_receipts' })
       }
 
       if (i < contacts.length - 1 && !campaignState.stopped) {
@@ -867,13 +1129,22 @@ async function runCampaign(data) {
           await sleep(pause * 1000)
           batchCount = 0
         }
-        const delay = randDelaySec(delayMin, delayMax)
+        const delay = stealth.humanDelaySec(delayMin, delayMax)
         _broadcast('wuzapi_campaign', { type: 'waiting', delay, next: i + 2 })
         await sleep(delay * 1000)
       }
     }
 
-    _broadcast('wuzapi_campaign', { type: 'done', success, failed, total: contacts.length, results: campaignState.results })
+    // Dá um tempo pros últimos recibos chegarem antes de fechar o relatório
+    // (os que chegarem depois atualizam o histórico salvo do mesmo jeito).
+    if (success > 0 && !campaignState.stopped) await sleep(10000)
+
+    const delivered = campaignState.results.filter(r => r.ack).length
+    const read = campaignState.results.filter(r => r.ack === 'read').length
+    _broadcast('wuzapi_campaign', { type: 'done', success, failed, delivered, read, noWhatsapp, total: contacts.length, results: campaignState.results })
+
+    finishedCampaignResults.set(startedAt.toString(), campaignState.results)
+    if (finishedCampaignResults.size > 5) finishedCampaignResults.delete(finishedCampaignResults.keys().next().value)
 
     saveHistoryRecord({
       id: startedAt.toString(),
@@ -881,11 +1152,15 @@ async function runCampaign(data) {
       messageType: 'buttons',
       payload: summarizePayload(payload),
       spinWithAI: !!spinWithAI,
+      twoStep: !!openerTemplate,
       startedAt,
       endedAt: Date.now(),
       total: contacts.length,
       success,
       failed,
+      delivered,
+      read,
+      noWhatsapp,
       skipped: contacts.length - success - failed,
       results: campaignState.results.map(r => ({ ...r })),
     })

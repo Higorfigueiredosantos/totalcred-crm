@@ -11,11 +11,16 @@ export interface WuzapiButton {
   text: string
   type?: 'reply' | 'url'
   url?: string
+  // Textos alternativos — cada envio sorteia um entre text e os variants
+  variants?: string[]
 }
 
 // images: várias imagens pra sortear uma por envio. image fica como a 1ª
 // (compatibilidade + thumbnail no histórico, que só guarda image/imageCount).
-export interface WuzapiPayload { text: string; footer?: string; image?: string; images?: string[]; imageCount?: number; buttons: WuzapiButton[] }
+// footer aceita variações separadas por "|" (sorteia uma por envio).
+// opener: abordagem em 2 passos — texto puro enviado antes, e o botão vem
+// em seguida citando essa mensagem.
+export interface WuzapiPayload { text: string; footer?: string; image?: string; images?: string[]; imageCount?: number; buttons: WuzapiButton[]; opener?: string }
 
 export interface WuzapiBatchDelay {
   enabled: boolean

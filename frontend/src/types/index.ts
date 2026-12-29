@@ -313,6 +313,12 @@ export interface WuzapiCampaignResult {
   error?: string
   sentAt?: number
   messageId?: string
+  // Recibo real do aparelho (evento ReadReceipt do wuzapi)
+  ack?: 'delivered' | 'read'
+  deliveredAt?: number
+  readAt?: number
+  openerId?: string
+  noWhatsapp?: boolean
 }
 
 export interface WuzapiCampaignHistoryRecord {
@@ -325,12 +331,17 @@ export interface WuzapiCampaignHistoryRecord {
   success: number
   failed: number
   skipped: number
+  delivered?: number
+  read?: number
+  noWhatsapp?: number
+  twoStep?: boolean
   results: WuzapiCampaignResult[]
   payload?: {
     text: string
     footer?: string
     image?: string
-    buttons: { id: string; text: string; type?: 'reply' | 'url'; url?: string }[]
+    opener?: string
+    buttons: { id: string; text: string; type?: 'reply' | 'url'; url?: string; variants?: string[] }[]
   }
 }
 

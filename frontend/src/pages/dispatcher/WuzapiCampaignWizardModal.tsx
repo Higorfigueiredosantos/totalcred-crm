@@ -2,6 +2,7 @@ import { useState } from 'react'
 import {
   FlaskConical, Upload, X, AlertCircle, Users, Loader2,
   FileText, Send, Plus, Trash2, RefreshCw, CheckCircle2, Image as ImageIcon, Link2, Zap, Eye, Shuffle,
+  MessagesSquare, ShieldCheck,
 } from 'lucide-react'
 import { useWuzapiInstances } from '../../hooks/useWuzapiInstances'
 import type { CsvContact } from '../../types'
@@ -58,6 +59,10 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
   const [footer, setFooter] = useState('')
   const [images, setImages] = useState<string[]>([])
   const [buttons, setButtons] = useState<WuzapiButton[]>([{ id: 'opt1', text: '', type: 'reply' }])
+  // Variações do texto de cada botão (campo livre, separadas por "|")
+  const [buttonVariants, setButtonVariants] = useState<Record<string, string>>({})
+  const [twoStep, setTwoStep] = useState(false)
+  const [opener, setOpener] = useState('')
 
   const hasImage = messageType === 'imageButtons'
 
@@ -176,7 +181,14 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
     if (activeButtons.length === 0) return 'Adicione ao menos um botão.'
     const badLink = activeButtons.find(b => b.type === 'url' && !b.url?.trim())
     if (badLink) return `Preencha a URL do botão "${badLink.text}".`
+    const longVariant = activeButtons.flatMap(b => variantsOf(b.id)).find(v => v.length > 20)
+    if (longVariant) return `A variação de botão "${longVariant}" passa de 20 caracteres.`
+    if (twoStep && !opener.trim()) return 'Escreva a mensagem de abertura (abordagem em 2 passos) ou desmarque a opção.'
     return null
+  }
+
+  function variantsOf(buttonId: string) {
+    return (buttonVariants[buttonId] || '').split('|').map(v => v.trim()).filter(Boolean)
   }
 
   function buildPayload() {
@@ -185,9 +197,14 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
       footer: footer || undefined,
       image: hasImage ? images[0] : undefined,
       images: hasImage ? images : undefined,
-      buttons: activeButtons.map(b => b.type === 'url'
-        ? { id: b.id, text: b.text, type: 'url' as const, url: b.url!.trim() }
-        : { id: b.id, text: b.text, type: 'reply' as const }),
+      opener: twoStep && opener.trim() ? opener.trim() : undefined,
+      buttons: activeButtons.map(b => {
+        const variants = variantsOf(b.id)
+        const base = { id: b.id, text: b.text, variants: variants.length ? variants : undefined }
+        return b.type === 'url'
+          ? { ...base, type: 'url' as const, url: b.url!.trim() }
+          : { ...base, type: 'reply' as const }
+      }),
     }
   }
 
@@ -204,6 +221,8 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
   const recipientCount = getActiveContacts().length
   const previewContact = getActiveContacts()[0]
   const previewText = applyVarsPreview(text, previewContact, firstNameOnly)
+  const previewOpener = twoStep ? applyVarsPreview(opener, previewContact, firstNameOnly) : ''
+  const previewFooter = footer.split('|')[0].trim()
 
   async function handleStart() {
     const contacts = getActiveContacts()
@@ -393,6 +412,22 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                 </div>
               )}
 
+              <div className="bg-gray-800/60 border border-gray-700 rounded-lg p-3 space-y-2">
+                <label className="flex items-center gap-2 text-xs text-gray-200 cursor-pointer select-none">
+                  <input type="checkbox" checked={twoStep} onChange={e => setTwoStep(e.target.checked)} className="rounded" />
+                  <MessagesSquare size={12} className="text-orange-400" /> Abordagem em 2 passos <span className="text-[10px] text-green-400">(recomendado contra anti-spam)</span>
+                </label>
+                <p className="text-[11px] text-gray-500 pl-5">
+                  Primeiro vai um texto simples (ex: "Oi {'{{name}}'}, tudo bem?"). Alguns segundos depois, a mensagem com botão chega
+                  respondendo (citando) essa abertura — como uma pessoa puxando conversa, em vez de um botão "do nada" no primeiro contato.
+                </p>
+                {twoStep && (
+                  <textarea value={opener} onChange={e => setOpener(e.target.value)} rows={2}
+                    placeholder={'Oi {{name}}, tudo bem? 😊'}
+                    className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-orange-500 resize-none" />
+                )}
+              </div>
+
               <div>
                 <label className="block text-xs text-gray-400 mb-1.5">{hasImage ? 'Legenda' : 'Texto da mensagem'}</label>
                 <textarea value={text} onChange={e => { setText(e.target.value); setSpinPreview({ loading: false, variants: [] }) }} rows={hasImage ? 3 : 5}
@@ -420,7 +455,9 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
               <div>
                 <label className="block text-xs text-gray-400 mb-1.5">Rodapé (opcional)</label>
                 <input value={footer} onChange={e => setFooter(e.target.value)}
+                  placeholder="ex: Equipe Comercial | Atendimento | Time de Vendas"
                   className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-orange-500" />
+                <p className="text-[10px] text-gray-500 mt-1">Separe variações com <code className="text-orange-300">|</code> — cada envio sorteia uma.</p>
               </div>
 
               <div>
@@ -456,6 +493,13 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                         <input value={btn.url || ''} onChange={e => updateButton(btn.id, { url: e.target.value })}
                           placeholder="https://..."
                           className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-orange-500" />
+                      )}
+                      <input value={buttonVariants[btn.id] || ''}
+                        onChange={e => setButtonVariants(v => ({ ...v, [btn.id]: e.target.value }))}
+                        placeholder="Variações (opcional): Tenho interesse | Me conta mais"
+                        className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-orange-500" />
+                      {variantsOf(btn.id).some(v => v.length > 20) && (
+                        <p className="text-[10px] text-red-400">Cada variação pode ter no máximo 20 caracteres.</p>
                       )}
                     </div>
                   ))}
@@ -577,7 +621,16 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
 
               <div className="bg-gray-800/50 rounded-lg p-3 text-xs text-gray-400 space-y-1">
                 <p className="flex items-center gap-1.5"><FileText size={11} /> {recipientCount} destinatário(s)</p>
-                <p className="flex items-center gap-1.5"><CheckCircle2 size={11} /> Mensagem: {MESSAGE_TYPES.find(m => m.value === messageType)?.label} · {activeButtons.length} botão(ões){hasImage && images.length > 1 ? ` · ${images.length} imagens em rodízio` : ''}{spinWithAI ? ' · texto variado por IA' : ''}</p>
+                <p className="flex items-center gap-1.5"><CheckCircle2 size={11} /> Mensagem: {twoStep ? 'abertura em texto + ' : ''}{MESSAGE_TYPES.find(m => m.value === messageType)?.label} · {activeButtons.length} botão(ões){hasImage && images.length > 1 ? ` · ${images.length} imagens em rodízio` : ''}{spinWithAI ? ' · texto variado por IA' : ''}</p>
+              </div>
+
+              <div className="bg-green-950/30 border border-green-800/30 rounded-lg p-3 text-[11px] text-green-200/80 space-y-1">
+                <p className="flex items-center gap-1.5 font-medium text-green-300"><ShieldCheck size={12} /> Proteções automáticas deste disparo</p>
+                <p>• "Digitando..." antes de cada mensagem, com online/offline em volta</p>
+                <p>• Imagem com arquivo único por envio e IDs de botão aleatórios</p>
+                <p>• Números conferidos em lote antes (quem não tem WhatsApp sai sem gastar envio)</p>
+                <p>• Lista em ordem embaralhada e ritmo irregular entre envios</p>
+                <p>• Recibo real de entrega/leitura — se as mensagens pararem de chegar, a instância sai da rotação</p>
               </div>
 
               {/* Preview de como a mensagem vai chegar pro cliente */}
@@ -585,8 +638,19 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                 <div className="flex items-center gap-1.5 text-[11px] text-gray-500">
                   <Eye size={11} /> Como vai chegar para o cliente {previewContact?.name ? `(ex: ${previewContact.name})` : ''}
                 </div>
-                <div className="max-w-xs mx-auto">
+                <div className="max-w-xs mx-auto space-y-2">
+                  {previewOpener && (
+                    <div className="bg-[#202c33] rounded-xl px-3 py-2 shadow-lg">
+                      <p className="text-sm text-gray-100 whitespace-pre-wrap">{previewOpener}</p>
+                    </div>
+                  )}
                   <div className="bg-[#202c33] rounded-xl overflow-hidden shadow-lg">
+                    {previewOpener && (
+                      <div className="mx-2 mt-2 border-l-4 border-[#00a884] bg-black/20 rounded px-2 py-1">
+                        <p className="text-[10px] text-[#00a884] font-medium">Você</p>
+                        <p className="text-[11px] text-gray-400 truncate">{previewOpener}</p>
+                      </div>
+                    )}
                     {hasImage && (
                       <div className="relative bg-gray-700 h-28 flex items-center justify-center overflow-hidden">
                         {images[0]
@@ -604,9 +668,9 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                         {previewText || <span className="text-gray-500">Escreva a mensagem no passo 2</span>}
                       </p>
                     </div>
-                    {footer && (
+                    {previewFooter && (
                       <div className="px-3 pb-2">
-                        <p className="text-xs text-gray-500">{footer}</p>
+                        <p className="text-xs text-gray-500">{previewFooter}</p>
                       </div>
                     )}
                     {activeButtons.length > 0 && (

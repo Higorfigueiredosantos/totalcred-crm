@@ -104,10 +104,31 @@ export function useWuzapiCampaigns() {
         if (i >= 0) next[i] = p.contact; else next.push(p.contact)
         return { ...prev, results: next, stats: { ...prev.stats, success: p.success, failed: p.failed } }
       })
-      addLog(p.contact?.status === 'success' ? `✅ ${p.contact.number}` : `❌ ${p.contact?.number} — ${p.contact?.error}`)
+      addLog(p.contact?.status === 'success'
+        ? `✈️ ${p.contact.number} — enviado${p.contact.via ? ` via ${p.contact.via}` : ''} (aguardando recibo de entrega)`
+        : p.contact?.noWhatsapp
+        ? `🚫 ${p.contact?.number} — não tem WhatsApp (pulado sem gastar envio)`
+        : `❌ ${p.contact?.number} — ${p.contact?.error}`)
+    }
+    if (p.type === 'ack_update') {
+      setCurrent(prev => {
+        if (!prev) return prev
+        const results = prev.results.map(r => r.number === p.number
+          ? { ...r, ack: p.ack, deliveredAt: r.deliveredAt ?? Date.now(), readAt: p.ack === 'read' ? Date.now() : r.readAt }
+          : r)
+        return { ...prev, results }
+      })
+      addLog(p.ack === 'read' ? `👀 ${p.number} — lido` : `📬 ${p.number} — entregue no aparelho`)
+    }
+    if (p.type === 'instance_suspended') {
+      addLog(`🛑 Instância ${p.instance} saiu da rotação: ${p.reason}.${p.remaining?.length ? ` Seguindo com: ${p.remaining.join(', ')}` : ''}`)
+    }
+    if (p.type === 'no_receipts') {
+      addLog('⚠️ Nenhum recibo de entrega chegou até agora — confira se a instância está recebendo eventos (webhook). O freio por entrega fica desligado enquanto isso.')
     }
     if (p.type === 'started') {
       addLog(`🔀 Instâncias em rotação: ${(p.instances as string[]).join(', ')}`)
+      addLog(`🛡️ Proteções: digitando antes de enviar, imagem/IDs únicos, ordem embaralhada${p.twoStep ? ', abordagem em 2 passos' : ''}`)
     }
     if (p.type === 'skipped') addLog(`⏭️ ${p.number} — já enviado anteriormente`)
     if (p.type === 'spin') {
@@ -124,7 +145,8 @@ export function useWuzapiCampaigns() {
     if (p.type === 'paused') { setCurrent(prev => prev ? { ...prev, paused: p.paused } : prev); addLog(p.paused ? '⏸️ Pausado' : '▶️ Retomado') }
     if (p.type === 'stopped') { setCurrent(prev => prev ? { ...prev, status: 'done', paused: false, endedAt: Date.now() } : prev); addLog('🛑 Interrompido.') }
     if (p.type === 'done') {
-      addLog(`🏁 Concluído! Sucesso: ${p.success}  Falha: ${p.failed}`)
+      addLog(`🏁 Concluído! Enviados: ${p.success} · Entregues: ${p.delivered ?? 0} · Lidos: ${p.read ?? 0} · Falha: ${p.failed}${p.noWhatsapp ? ` (${p.noWhatsapp} sem WhatsApp)` : ''}`)
+      if (Array.isArray(p.results)) setCurrent(prev => prev ? { ...prev, results: p.results } : prev)
       setCurrent(prev => prev ? { ...prev, status: 'done', paused: false, endedAt: Date.now() } : prev)
       setTimeout(loadHistory, 1500)
     }
@@ -196,8 +218,9 @@ export function useWuzapiCampaigns() {
   }
 
   function exportResultsCSV(results: WuzapiCampaignResult[], fileName: string) {
-    const csv = ['Número,Nome,Status,Instância,Erro',
-      ...results.map(r => `"${r.number}","${r.name || ''}","${r.status}","${r.via || ''}","${r.error || ''}"`)
+    const ackLabel = (r: WuzapiCampaignResult) => r.ack === 'read' ? 'lido' : r.ack === 'delivered' ? 'entregue' : (r.status === 'success' ? 'sem recibo' : '')
+    const csv = ['Número,Nome,Status,Entrega,Instância,Erro',
+      ...results.map(r => `"${r.number}","${r.name || ''}","${r.status}","${ackLabel(r)}","${r.via || ''}","${r.error || ''}"`)
     ].join('\n')
     const a = document.createElement('a')
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
