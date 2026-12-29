@@ -38,6 +38,10 @@ function init({ broadcast, getConvId }) {
   if (getConvId) _getConvId = getConvId
   resyncAllWebhooks()
   startWuzapiWatchdog()
+  // Campanha interrompida por reinício do servidor/deploy: retoma sozinha.
+  setTimeout(() => {
+    try { resumePersistedCampaign() } catch (e) { console.error('[Wuzapi] Erro ao retomar campanha:', e.message) }
+  }, 20000)
 }
 
 function ensureDataDir() {
@@ -787,6 +791,61 @@ const campaignState = {
   startedAt: null,
 }
 
+// ── Campanha salva em disco (sobrevive a reinício do servidor/deploy) ───────
+// A campanha rodava só na memória: se o servidor reiniciasse no meio (já
+// aconteceu — desligamento pelo provedor da VPS), ela sumia sem registro e a
+// tela ficava parada em "Enviando...". Agora:
+//   RUNNING_CONFIG_FILE  — gravado 1x no início: config + contatos na ordem
+//                          sorteada (inclui as imagens, por isso não é
+//                          regravado a cada envio)
+//   RUNNING_PROGRESS_FILE — gravado a cada contato: resultados + próximo índice
+// Ao subir, o backend retoma a campanha de onde parou (ver resumePersistedCampaign).
+const RUNNING_CONFIG_FILE = path.join(DATA_DIR, 'wuzapi_campaign_running.json')
+const RUNNING_PROGRESS_FILE = path.join(DATA_DIR, 'wuzapi_campaign_progress.json')
+
+function persistCampaignConfig(data, contacts, startedAt) {
+  try {
+    ensureDataDir()
+    fs.writeFileSync(RUNNING_CONFIG_FILE, JSON.stringify({ data: { ...data, contacts: undefined }, contacts, startedAt }))
+  } catch (e) { console.error('[Wuzapi] Erro ao salvar campanha em disco:', e.message) }
+}
+
+function persistCampaignProgress(nextIndex) {
+  if (!campaignState.startedAt) return
+  try {
+    const tmp = RUNNING_PROGRESS_FILE + '.tmp'
+    fs.writeFileSync(tmp, JSON.stringify({
+      startedAt: campaignState.startedAt,
+      nextIndex: nextIndex ?? campaignState.nextIndex ?? 0,
+      paused: campaignState.paused,
+      results: campaignState.results,
+    }))
+    fs.renameSync(tmp, RUNNING_PROGRESS_FILE)
+    if (nextIndex != null) campaignState.nextIndex = nextIndex
+  } catch (e) { console.error('[Wuzapi] Erro ao salvar progresso da campanha:', e.message) }
+}
+
+function clearPersistedCampaign() {
+  for (const f of [RUNNING_CONFIG_FILE, RUNNING_PROGRESS_FILE]) {
+    try { fs.rmSync(f, { force: true }) } catch (e) {}
+  }
+}
+
+function loadPersistedCampaign() {
+  try {
+    if (!fs.existsSync(RUNNING_CONFIG_FILE)) return null
+    const cfg = JSON.parse(fs.readFileSync(RUNNING_CONFIG_FILE, 'utf8'))
+    let prog = { nextIndex: 0, results: [], paused: false }
+    if (fs.existsSync(RUNNING_PROGRESS_FILE)) prog = JSON.parse(fs.readFileSync(RUNNING_PROGRESS_FILE, 'utf8'))
+    if (!cfg?.data || !Array.isArray(cfg.contacts) || !cfg.startedAt) return null
+    if (prog.startedAt && prog.startedAt !== cfg.startedAt) prog = { nextIndex: 0, results: [], paused: false }
+    return { data: { ...cfg.data, contacts: cfg.contacts }, contacts: cfg.contacts, startedAt: cfg.startedAt, ...prog, startedAt: cfg.startedAt }
+  } catch (e) {
+    console.error('[Wuzapi] Campanha salva ilegível, descartando:', e.message)
+    return null
+  }
+}
+
 function loadHistory() {
   try {
     if (fs.existsSync(HISTORY_FILE)) return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'))
@@ -882,10 +941,13 @@ const FREIO_MIN_RATE = 0.2
 // Quantos números consultar por vez no /user/check (em vez de 1 por envio)
 const CHECK_BATCH_SIZE = 20
 
-async function runCampaign(data) {
+// resume (opcional): campanha salva em disco sendo retomada depois de um
+// reinício — { contacts (já na ordem sorteada), results, nextIndex, startedAt, paused }.
+async function runCampaign(data, resume = null) {
   const { name, payload, instanceNames, delayMin = 5, delayMax = 15, batchDelay, spinWithAI, firstNameOnly } = data
   // Ordem embaralhada: planilha costuma vir ordenada (números em sequência).
-  const contacts = stealth.shuffled(data.contacts || [])
+  // Na retomada mantém a ordem já sorteada (o índice salvo depende dela).
+  const contacts = resume ? resume.contacts : stealth.shuffled(data.contacts || [])
   const imageBag = createShuffleBag(campaignImages(payload))
   const spinner = spinWithAI ? createTemplateSpinner(payload?.text || '') : null
   const openerTemplate = String(payload?.opener || '').trim()
@@ -906,10 +968,24 @@ async function runCampaign(data) {
     // devolver um status momentaneamente errado por uma falha pontual do
     // wuzapi), se cada instância escolhida está mesmo logada ANTES de gastar
     // tentativas de envio nela.
-    const statuses = await Promise.all(
-      instanceNames.map(n => getInstanceStatus(n).catch(() => ({ instance: n, status: 'disconnected' })))
-    )
-    const offline = statuses.filter(s => s.status !== 'connected').map(s => s.instance)
+    // Na retomada, as instâncias ainda podem estar reconectando (o servidor
+    // acabou de subir) — espera até RESUME_WAIT_MS antes de desistir.
+    const checkOffline = async () => {
+      const statuses = await Promise.all(
+        instanceNames.map(n => getInstanceStatus(n).catch(() => ({ instance: n, status: 'disconnected' })))
+      )
+      return statuses.filter(s => s.status !== 'connected').map(s => s.instance)
+    }
+    let offline = await checkOffline()
+    if (resume) {
+      const until = Date.now() + RESUME_WAIT_MS
+      while (offline.length && Date.now() < until && !campaignState.stopped) {
+        _broadcast('wuzapi_campaign', { type: 'resume_waiting', offline })
+        await sleep(15000)
+        offline = await checkOffline()
+      }
+      if (campaignState.stopped) throw new Error('Retomada cancelada')
+    }
     if (offline.length) {
       throw new Error(`Essas instâncias não estão conectadas: ${offline.join(', ')}. Reconecte antes de iniciar o disparo.`)
     }
@@ -933,24 +1009,57 @@ async function runCampaign(data) {
     const batchPauseMin = bd ? bd.pauseMin : CAMPAIGN_BATCH_PAUSE_MIN
     const batchPauseMax = bd ? Math.max(bd.pauseMax, bd.pauseMin) : CAMPAIGN_BATCH_PAUSE_MAX
 
-    campaignState.results = []
-    campaignState.paused = false
+    const startedAt = resume ? resume.startedAt : Date.now()
+    // Contato que estava "enviando" na hora da queda: não dá pra saber se a
+    // mensagem saiu. Se já tinha ID, saiu; sem ID, marca como falha em vez
+    // de reenviar (mandar 2x pro mesmo cliente é pior que pular 1).
+    // Se o último contato reservado ainda nem tinha começado a enviar (sem
+    // etapa registrada — caiu durante a consulta/"digitando"), nada saiu pra
+    // ele: volta pra fila em vez de virar falha.
+    if (resume?.results?.length) {
+      const last = resume.results[resume.results.length - 1]
+      if (last.status === 'sending' && !last.stage && !last.messageId && !last.openerId) {
+        resume.results = resume.results.slice(0, -1)
+        resume.nextIndex = last.index
+      }
+    }
+    const priorResults = (resume?.results || []).map(r => r.status !== 'sending' ? r
+      : r.messageId ? { ...r, status: 'success', sentAt: r.sentAt || Date.now() }
+      : { ...r, status: 'failed', stage: undefined, error: r.openerId ? 'Servidor reiniciou depois da mensagem de abertura e antes do botão — não reenviado pra evitar duplicidade' : 'Interrompido no meio do envio (servidor reiniciou) — não reenviado pra evitar mensagem duplicada' })
+    campaignState.results = priorResults
+    campaignState.paused = !!resume?.paused
     campaignState.stopped = false
     campaignState.running = true
     campaignState.current = data
     campaignState.receiptsSeen = 0
-    const startedAt = Date.now()
     campaignState.startedAt = startedAt
-    let success = 0, failed = 0, noWhatsapp = 0
+    campaignState.nextIndex = resume?.nextIndex || 0
+    let success = priorResults.filter(r => r.status === 'success').length
+    let failed = priorResults.filter(r => r.status === 'failed').length
+    let noWhatsapp = priorResults.filter(r => r.noWhatsapp).length
     let consecutiveFailures = 0
     let batchCount = 0
-    let rrIndex = 0
+    let rrIndex = success
     let active = [...instanceNames]
     const sentByInstance = Object.fromEntries(instanceNames.map(n => [n, []]))
+    for (const r of priorResults) {
+      if (r.status === 'success') {
+        if (r.via && sentByInstance[r.via]) sentByInstance[r.via].push({ at: r.sentAt || startedAt, result: r })
+        campaignState.sentNumbers.add(r.number)
+      }
+      // recibos que chegarem depois da retomada continuam sendo contados
+      trackCampaignMsg(r.messageId, r, startedAt, r.via)
+      trackCampaignMsg(r.openerId, r, startedAt, r.via)
+    }
     const jidCache = new Map()
     let warnedNoReceipts = false
 
-    _broadcast('wuzapi_campaign', { type: 'started', instances: instanceNames, total: contacts.length, twoStep: !!openerTemplate })
+    if (!resume) persistCampaignConfig(data, contacts, startedAt)
+    persistCampaignProgress(campaignState.nextIndex)
+
+    _broadcast('wuzapi_campaign', resume
+      ? { type: 'resumed', instances: instanceNames, total: contacts.length, from: campaignState.nextIndex + 1, name, startedAt, results: priorResults, paused: campaignState.paused }
+      : { type: 'started', instances: instanceNames, total: contacts.length, twoStep: !!openerTemplate })
 
     // Consulta "tem WhatsApp?" em lote, só quando o cache não tem o contato
     // da vez: pega os próximos CHECK_BATCH_SIZE ainda não consultados.
@@ -984,23 +1093,29 @@ async function runCampaign(data) {
     // Aquecimento: o primeiro envio também espera um delay aleatório (mesma
     // faixa configurada pra entre contatos) em vez de sair na hora que o
     // usuário clica "Iniciar".
+    const startIndex = campaignState.nextIndex || 0
     const warmup = stealth.humanDelaySec(delayMin, delayMax)
-    _broadcast('wuzapi_campaign', { type: 'waiting', delay: warmup, next: 1 })
+    _broadcast('wuzapi_campaign', { type: 'waiting', delay: warmup, next: startIndex + 1 })
     await sleep(warmup * 1000)
 
-    for (let i = 0; i < contacts.length; i++) {
+    for (let i = startIndex; i < contacts.length; i++) {
       if (campaignState.stopped) break
-      while (campaignState.paused) await sleep(500)
+      while (campaignState.paused && !campaignState.stopped) await sleep(500)
+      if (campaignState.stopped) break
 
       const contact = contacts[i]
 
       if (campaignState.sentNumbers.has(contact.number)) {
         _broadcast('wuzapi_campaign', { type: 'skipped', number: contact.number, current: i + 1, total: contacts.length })
+        persistCampaignProgress(i + 1)
         continue
       }
 
       const result = { index: i, number: contact.number, name: contact.name || contact.number, status: 'sending' }
       campaignState.results.push(result)
+      // "Reserva" o contato já com status 'sending': se o servidor cair agora,
+      // a retomada sabe que esse contato estava em envio (ver priorResults).
+      persistCampaignProgress(i + 1)
       _broadcast('wuzapi_campaign', { type: 'progress', contact: result, success, failed, total: contacts.length, current: i + 1 })
 
       const instanceName = active[rrIndex % active.length]
@@ -1018,6 +1133,7 @@ async function runCampaign(data) {
         failed++
         noWhatsapp++
         _broadcast('wuzapi_campaign', { type: 'result', contact: result, success, failed })
+        persistCampaignProgress(i + 1)
         continue
       }
 
@@ -1058,6 +1174,8 @@ async function runCampaign(data) {
           }
           openerText = applyVars(openerText, contact, firstNameOnly)
           await simulateTyping(client, jid, stealth.typingSecondsFor(openerText))
+          result.stage = 'opener'
+          persistCampaignProgress()
           const op = await postTextToJid(client, jid, openerText)
           result.openerId = op.messageId || undefined
           trackCampaignMsg(op.messageId, result, startedAt, instanceName)
@@ -1068,7 +1186,10 @@ async function runCampaign(data) {
         }
 
         await simulateTyping(client, jid, stealth.typingSecondsFor(resolved.text))
+        result.stage = 'buttons'
+        persistCampaignProgress()
         const sent = await sendButtons(instanceName, contact.number, resolved, { jid, randomIds: true, quote })
+        delete result.stage
         await sleep(stealth.randBetween(800, 2500))
         await goOffline(client)
 
@@ -1083,6 +1204,7 @@ async function runCampaign(data) {
         consecutiveFailures = 0
         campaignState.sentNumbers.add(contact.number)
         _broadcast('wuzapi_campaign', { type: 'result', contact: result, success, failed })
+        persistCampaignProgress(i + 1)
         broadcastOutboundEcho(instanceName, contact.number, resolved, sent?.messageId)
       } catch (e) {
         goOffline(client)
@@ -1092,6 +1214,7 @@ async function runCampaign(data) {
         failed++
         consecutiveFailures++
         _broadcast('wuzapi_campaign', { type: 'result', contact: result, success, failed })
+        persistCampaignProgress(i + 1)
 
         if (consecutiveFailures >= CAMPAIGN_MAX_CONSECUTIVE_FAILURES) {
           campaignState.stopped = true
@@ -1169,6 +1292,7 @@ async function runCampaign(data) {
       results: campaignState.results.map(r => ({ ...r })),
     })
 
+    clearPersistedCampaign()
     campaignState.running = false
     campaignState.current = null
     campaignState.startedAt = null
@@ -1180,12 +1304,59 @@ async function runCampaign(data) {
     // broadcast aqui o usuário via a campanha "sumir" sem nenhuma explicação.
     _broadcast('wuzapi_campaign', {
       type: 'circuit_break',
-      reason: `⚠️ Não foi possível iniciar o disparo: ${e.message}`,
+      reason: resume
+        ? `⚠️ Não foi possível retomar a campanha "${name || 'Campanha Wuzapi'}" depois do reinício do servidor: ${e.message}. O que já tinha sido enviado ficou salvo no histórico.`
+        : `⚠️ Não foi possível iniciar o disparo: ${e.message}`,
     })
+    // Retomada que não deu certo: guarda o parcial no histórico em vez de
+    // perder o registro do que já foi enviado.
+    if (resume) {
+      const results = (campaignState.results?.length ? campaignState.results : resume.results || [])
+      saveHistoryRecord({
+        id: String(resume.startedAt),
+        name: `${name || 'Campanha Wuzapi'} (interrompida)`,
+        messageType: 'buttons',
+        payload: summarizePayload(payload),
+        spinWithAI: !!spinWithAI,
+        twoStep: !!String(payload?.opener || '').trim(),
+        startedAt: resume.startedAt,
+        endedAt: Date.now(),
+        total: contacts.length,
+        success: results.filter(r => r.status === 'success').length,
+        failed: results.filter(r => r.status === 'failed').length,
+        delivered: results.filter(r => r.ack).length,
+        read: results.filter(r => r.ack === 'read').length,
+        skipped: contacts.length - results.length,
+        results: results.map(r => ({ ...r })),
+      })
+    }
+    clearPersistedCampaign()
     campaignState.running = false
     campaignState.current = null
     campaignState.startedAt = null
   }
+}
+
+// Ao subir o backend: se havia campanha em andamento salva em disco
+// (servidor reiniciou/deploy no meio), retoma de onde parou. Espera um pouco
+// antes pro wuzapi e as sessões subirem; runCampaign ainda espera até
+// RESUME_WAIT_MS pelas instâncias reconectarem.
+const RESUME_WAIT_MS = 10 * 60 * 1000
+function resumePersistedCampaign() {
+  const saved = loadPersistedCampaign()
+  if (!saved) { clearPersistedCampaign(); return }
+  if (campaignState.current) return
+  const done = (saved.results || []).length
+  console.log(`[Wuzapi] Retomando campanha "${saved.data?.name}" (${done}/${saved.contacts.length} já processados)`)
+  // Ocupa o estado já (antes da espera pelas instâncias) — a tela mostra a
+  // campanha e ninguém inicia outra por cima enquanto ela retoma.
+  campaignState.current = saved.data
+  campaignState.startedAt = saved.startedAt
+  campaignState.results = saved.results || []
+  campaignState.paused = !!saved.paused
+  campaignState.stopped = false
+  campaignState.running = true
+  runCampaign(saved.data, saved)
 }
 
 // ── Maturador (BETA) ──────────────────────────────────────────────────────────
@@ -1865,6 +2036,8 @@ function getMaturadorStatus() {
 
 module.exports = {
   init,
+  clearPersistedCampaign,
+  persistCampaignProgress,
   summarizePayload,
   listInstances,
   createInstance,

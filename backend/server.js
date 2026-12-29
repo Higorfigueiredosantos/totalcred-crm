@@ -2513,6 +2513,7 @@ app.post(['/api/wuzapi-campaign/spin-preview', '/api/ai/spin-preview'], async (r
 app.post('/api/wuzapi-campaign/pause', (_req, res) => {
   wuzapi.campaignState.paused = !wuzapi.campaignState.paused
   broadcast('wuzapi_campaign', { type: 'paused', paused: wuzapi.campaignState.paused })
+  wuzapi.persistCampaignProgress()
   res.json({ paused: wuzapi.campaignState.paused })
 })
 
@@ -2530,6 +2531,7 @@ app.post('/api/wuzapi-campaign/force-reset', (_req, res) => {
   wuzapi.campaignState.startedAt = null
   wuzapi.campaignState.running = false
   wuzapi.campaignState.stopped = true
+  wuzapi.clearPersistedCampaign()
   broadcast('wuzapi_campaign', { type: 'circuit_break', reason: '⚠️ Campanha encerrada manualmente (estava travada).' })
   res.json({ ok: true })
 })

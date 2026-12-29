@@ -46,33 +46,56 @@ export function useWuzapiCampaigns() {
   // React), mas o backend continuava recusando iniciar uma campanha nova —
   // o usuário via só o erro "já em andamento", sem nada na tela pra
   // pausar/parar a que já estava rodando de verdade.
-  useEffect(() => {
+  // Busca o estado real da campanha no servidor e alinha a tela com ele.
+  // Roda ao montar, ao reconectar o WebSocket (servidor reiniciou/caiu — os
+  // eventos do meio do caminho se perderam) e quando o servidor avisa que
+  // retomou uma campanha salva em disco.
+  function syncCurrent(reason: 'mount' | 'reconnect' | 'resumed') {
     fetch('/api/wuzapi-campaign/current').then(r => r.json()).then(snap => {
-      if (!snap) return
+      if (!snap) {
+        // Servidor não tem campanha rodando: se a tela achava que tinha,
+        // ela acabou enquanto a conexão estava fora — não deixa travado.
+        if (reason !== 'mount') {
+          setCurrent(prev => prev && prev.status === 'running'
+            ? { ...prev, status: 'done', paused: false, waiting: 0, endedAt: Date.now(), log: [...prev.log, `[${new Date().toLocaleTimeString('pt-BR')}] ⚠️ A conexão com o servidor caiu e a campanha não está mais rodando — confira o resultado no histórico.`] }
+            : prev)
+          setTimeout(loadHistory, 1000)
+        }
+        return
+      }
       const results: WuzapiCampaignResult[] = snap.results || []
       const success = results.filter(r => r.status === 'success').length
       const failed = results.filter(r => r.status === 'failed').length
-      setCurrent({
+      const note = reason === 'mount'
+        ? '🔄 Campanha em andamento recuperada após recarregar a página.'
+        : reason === 'reconnect'
+        ? '🔌 Conexão com o servidor restabelecida — estado da campanha atualizado.'
+        : '♻️ O servidor reiniciou e retomou a campanha de onde parou.'
+      const ts = new Date().toLocaleTimeString('pt-BR')
+      setCurrent(prev => ({
         id: `live-${snap.startedAt}`,
-        name: snap.name || 'Campanha Wuzapi',
+        name: (prev && prev.createdAt === snap.startedAt ? prev.name : null) ?? lookupCampaignName(snap.startedAt) ?? snap.name ?? 'Campanha Wuzapi',
         status: 'running',
         instanceNames: snap.instanceNames || [],
         createdAt: snap.startedAt,
         stats: { current: results.length, total: snap.total, success, failed },
-        log: ['🔄 Campanha em andamento recuperada após recarregar a página.'],
+        log: [...(prev && Math.abs(prev.createdAt - snap.startedAt) < 5000 ? prev.log : []), `[${ts}] ${note}`],
         results,
         finalStats: null,
         waiting: 0,
         paused: !!snap.paused,
         fromHistory: false,
         payload: snap.payload,
-      })
+      }))
     }).catch(() => {})
-  }, [])
+  }
+
+  useEffect(() => { syncCurrent('mount') }, [])
 
   useEffect(() => {
     const off = onWSMessage('wuzapi_campaign', (p: any) => handleCampaignEvent(p))
-    return () => off()
+    const offRe = onWSMessage('__reconnected', () => syncCurrent('reconnect'))
+    return () => { off(); offRe() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -122,6 +145,13 @@ export function useWuzapiCampaigns() {
     }
     if (p.type === 'instance_suspended') {
       addLog(`🛑 Instância ${p.instance} saiu da rotação: ${p.reason}.${p.remaining?.length ? ` Seguindo com: ${p.remaining.join(', ')}` : ''}`)
+    }
+    if (p.type === 'resumed') {
+      syncCurrent('resumed')
+      setTimeout(() => addLog(`▶️ Continuando do contato ${p.from} de ${p.total}`), 300)
+    }
+    if (p.type === 'resume_waiting') {
+      addLog(`⏳ Aguardando instâncias reconectarem para retomar: ${(p.offline as string[]).join(', ')}`)
     }
     if (p.type === 'no_receipts') {
       addLog('⚠️ Nenhum recibo de entrega chegou até agora — confira se a instância está recebendo eventos (webhook). O freio por entrega fica desligado enquanto isso.')
