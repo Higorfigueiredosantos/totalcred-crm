@@ -132,9 +132,10 @@ export function useWuzapiCampaigns() {
     }
     if (p.type === 'skipped') addLog(`⏭️ ${p.number} — já enviado anteriormente`)
     if (p.type === 'spin') {
+      const what = p.part === 'opener' ? 'abertura' : 'mensagem'
       addLog(p.ok
-        ? `🤖 ${p.number} — mensagem variada pela IA (variáveis conferidas)`
-        : `⚠️ ${p.number} — IA não gerou variação válida (${p.reason || 'sem motivo'}), enviando texto original`)
+        ? `🤖 ${p.number} — ${what} variada pela IA (variáveis conferidas)`
+        : `⚠️ ${p.number} — IA não gerou variação válida da ${what} (${p.reason || 'sem motivo'}), enviando texto original`)
     }
     if (p.type === 'waiting') { startWait(p.delay); addLog(`⏱️ Aguardando ${p.delay}s`) }
     if (p.type === 'batch_pause') { startWait(p.seconds); addLog(`⏸️ Pausa de segurança (${p.seconds}s) após ${p.batchCount} envios seguidos`) }

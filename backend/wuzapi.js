@@ -1051,7 +1051,11 @@ async function runCampaign(data) {
         let quote = null
         if (openerTemplate) {
           let openerText = openerTemplate
-          if (openerSpinner) openerText = (await openerSpinner.next()).text
+          if (openerSpinner) {
+            const spunOpener = await openerSpinner.next()
+            openerText = spunOpener.text
+            _broadcast('wuzapi_campaign', { type: 'spin', part: 'opener', ok: spunOpener.ok, number: contact.number, reason: spunOpener.ok ? undefined : spunOpener.reason })
+          }
           openerText = applyVars(openerText, contact, firstNameOnly)
           await simulateTyping(client, jid, stealth.typingSecondsFor(openerText))
           const op = await postTextToJid(client, jid, openerText)

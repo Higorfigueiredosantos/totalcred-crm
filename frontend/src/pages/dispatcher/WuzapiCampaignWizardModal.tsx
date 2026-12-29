@@ -82,7 +82,7 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
   const [batchDelay, setBatchDelay] = useState<WuzapiBatchDelay>({ enabled: false, everyMin: 10, everyMax: 20, pauseMin: 90, pauseMax: 240 })
   const [spinWithAI, setSpinWithAI] = useState(false)
   const [firstNameOnly, setFirstNameOnly] = useState(false)
-  const [spinPreview, setSpinPreview] = useState<{ loading: boolean; variants: string[]; error?: string }>({ loading: false, variants: [] })
+  const [spinPreview, setSpinPreview] = useState<{ loading: boolean; variants: string[]; openerVariants?: string[]; error?: string }>({ loading: false, variants: [] })
 
   function getActiveContacts(): CsvContact[] {
     return contactsTab === 'csv' ? csvContacts : parseContacts(contactsText)
@@ -108,15 +108,28 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
 
   async function handleSpinPreview() {
     if (!text.trim()) return alert('Escreva o texto da mensagem no passo 2 primeiro.')
-    setSpinPreview({ loading: true, variants: [] })
-    try {
+    setSpinPreview({ loading: true, variants: [], openerVariants: [] })
+    const fetchVariants = async (t: string) => {
       const r = await fetch('/api/wuzapi-campaign/spin-preview', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, count: 3 }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: t, count: 3 }),
       })
-      const d = await r.json()
-      setSpinPreview({ loading: false, variants: d.variants || [], error: d.error })
+      return r.json() as Promise<{ variants?: string[]; error?: string }>
+    }
+    try {
+      // Na abordagem em 2 passos a abertura também é variada pela IA no
+      // disparo (spinner próprio) — a prévia mostra as duas.
+      const [main, op] = await Promise.all([
+        fetchVariants(text),
+        twoStep && opener.trim() ? fetchVariants(opener) : Promise.resolve(null),
+      ])
+      setSpinPreview({
+        loading: false,
+        variants: main.variants || [],
+        openerVariants: op?.variants || [],
+        error: main.error || op?.error,
+      })
     } catch (e: any) {
-      setSpinPreview({ loading: false, variants: [], error: e?.message || 'Falha ao gerar prévia' })
+      setSpinPreview({ loading: false, variants: [], openerVariants: [], error: e?.message || 'Falha ao gerar prévia' })
     }
   }
 
@@ -598,6 +611,9 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                     As variáveis {'{{...}}'}, números, valores e links ficam <span className="text-gray-300">sempre idênticos ao original</span> — toda
                     versão é conferida antes do envio; se a IA mexer em qualquer um deles, a versão é descartada e é gerada outra
                     (se nenhuma passar, vai o texto original).
+                    {twoStep && opener.trim() && (
+                      <> A <span className="text-gray-300">mensagem de abertura</span> (2 passos) também é variada a cada envio, com as mesmas regras.</>
+                    )}
                   </p>
                   <button onClick={handleSpinPreview} disabled={spinPreview.loading}
                     className="flex items-center gap-1.5 px-2.5 py-1.5 bg-gray-800 hover:bg-gray-700 text-yellow-300 text-[11px] rounded-lg disabled:opacity-50">
@@ -605,6 +621,16 @@ export default function WuzapiCampaignWizardModal({ onClose, onStart, onResetSen
                   </button>
                   {spinPreview.error && (
                     <p className="text-[11px] text-red-400 flex items-center gap-1"><AlertCircle size={11} /> {spinPreview.error}</p>
+                  )}
+                  {(spinPreview.openerVariants?.length ?? 0) > 0 && (
+                    <div className="space-y-1.5">
+                      {spinPreview.openerVariants!.map((v, i) => (
+                        <div key={`op${i}`} className="bg-gray-800 border border-orange-800/40 rounded-lg px-3 py-2">
+                          <p className="text-[10px] text-orange-400/80 mb-0.5">Abertura — variação {i + 1}</p>
+                          <p className="text-xs text-gray-200 whitespace-pre-wrap leading-relaxed">{applyVarsPreview(v, previewContact, firstNameOnly)}</p>
+                        </div>
+                      ))}
+                    </div>
                   )}
                   {spinPreview.variants.length > 0 && (
                     <div className="space-y-1.5">
